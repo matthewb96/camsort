@@ -21,6 +21,7 @@ import contextily as cx
 import geopy.distance
 import numpy as np
 import pandas as pd
+import requests
 from matplotlib import axes, dates
 from matplotlib import pyplot as plt
 from mpl_toolkits import mplot3d
@@ -295,12 +296,19 @@ def group_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
     """Cluster images into groups."""
     data = pd.DataFrame(
         [
-            (i.path.stem, i.location.latitude, i.location.longitude, i.created_at)
+            (
+                i.path.resolve(),
+                i.path.stem,
+                i.location.latitude,
+                i.location.longitude,
+                i.created_at,
+            )
             for i in images
         ],
-        columns=["name", "latitude", "longitude", "datetime"],
+        columns=["path", "name", "latitude", "longitude", "datetime"],
     )
-    data["timestamp"] = dates.date2num(data["datetime"])
+    # Aggregate timestamp to day only, as we don't need anymore precision than that
+    data["timestamp"] = dates.date2num(data["datetime"].dt.date)
 
     location_mask = ~data[["latitude", "longitude"]].isna().any(axis=1)
     date_mask = ~data["timestamp"].isna()
@@ -320,13 +328,13 @@ def group_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
     data["group"] = rng.integers(0, 10, len(data))
     _plot_full_and_separate(output_path, data, location_mask, date_mask, "Random Clusters")
 
-    for n_clusters in (20, 50):
+    for n_clusters in (50, 100):
         LOG.info("Fitting KMeans clustering for %s clusters", n_clusters)
-        # KMeans doesn't allow Nans, fill with median to have least impact on clustering
+        # KMeans doesn't allow Nans, fill with mean to have least impact on clustering
         cluster_data = data[["longitude", "latitude", "timestamp"]].fillna(
-            data[["longitude", "latitude", "timestamp"]].median()
+            data[["longitude", "latitude", "timestamp"]].mean()
         )
-        kmeans = cluster.MiniBatchKMeans(n_clusters).fit(cluster_data)
+        kmeans = cluster.KMeans(n_clusters).fit(cluster_data)
         data["group"] = kmeans.predict(cluster_data)
         _plot_full_and_separate(
             output_path,
@@ -334,7 +342,7 @@ def group_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
             location_mask,
             date_mask,
             f"KMeans {n_clusters} Clusters",
-            metadata={"NFeatures": kmeans.n_features_in_, "KMeans Inertia": kmeans.inertia_},
+            metadata={"KMeans Inertia": _fmt_number(kmeans.inertia_)},
         )
 
 
@@ -363,9 +371,9 @@ def _plot_full_and_separate(
         func
     )
 
-    output_path = output_path.with_suffix(".csv")
-    data.to_csv(output_path, index=False)
-    LOG.info("Written: %s", output_path)
+    csv_path = output_path.with_suffix(".csv")
+    data.to_csv(csv_path, index=False)
+    LOG.info("Written: %s", csv_path)
 
     LOG.debug("Plotting all random groups")
     plot_locations_timeline(
@@ -388,6 +396,14 @@ def _plot_full_and_separate(
             fig_title=f"Group {name} from {cluster_title}",
             metadata=metadata,
         )
+
+
+def _fmt_number(value: int | float) -> str:
+    if isinstance(value, int):
+        return f"{value:,}"
+    if value < 0.01 or value > 1e10:
+        return f"{value:.1e}"
+    return f"{value:,.1f}"
 
 
 def plot_locations_timeline(
@@ -423,51 +439,55 @@ def plot_locations_timeline(
     """
     if metadata is None:
         metadata = {}
-    metadata["Date Range"] = (
-        f"{data['datetime'].min():%d/%m/%Y} - {data['datetime'].max():%d/%m/%Y}"
-    )
-    metadata["Mean Distance (km)"] = data["centroid_distance"].mean()
-    metadata["Max Distance (km)"] = data["centroid_distance"].max()
-    metadata["Median Distance (km)"] = data["centroid_distance"].median()
-    metadata["Has Date"] = f"{date_mask.sum():,} ({date_mask.sum() / len(date_mask):.1%})"
+    metadata["N Images"] = f"{len(data):,}"
+    min_date: datetime.datetime = data["datetime"].min()
+    max_date: datetime.datetime = data["datetime"].max()
+    day_range = (max_date - min_date).days + 1
+    unique_days = len(data["datetime"].dt.date.unique())
+
+    metadata["Has Date"] = f"{date_mask.sum()} ({date_mask.sum() / len(date_mask):.1%})"
+    metadata["Min Date"] = f"{min_date:%d/%m/%Y}"
+    metadata["Max Date"] = f"{max_date:%d/%m/%Y}"
+    metadata["Day Range"] = f"{day_range:,}"
+    metadata["Unique Days"] = f"{unique_days:,} ({unique_days / day_range:.1%})"
+
     metadata["Has Coordinates"] = (
         f"{location_mask.sum():,} ({location_mask.sum() / len(location_mask):.1%})"
     )
+    metadata["Mean Distance (km)"] = _fmt_number(data["centroid_distance"].mean())
+    metadata["Max Distance (km)"] = _fmt_number(data["centroid_distance"].max())
+    metadata["Median Distance (km)"] = _fmt_number(data["centroid_distance"].median())
 
     fig = plt.figure(figsize=(15, 15))
-    nrows, ncols = 3, 3
+    nrows, ncols = 2, 3
     _map_locations(
         fig.add_subplot(
             nrows,
             ncols,
-            (1, 3),
+            (1, 2),
         ),
         data[location_mask],
         legend=legend,
     )
-    _plot_timeline(fig.add_subplot(nrows, ncols, 4), data[date_mask], legend=legend)
-    _plot_3d(
-        fig.add_subplot(nrows, ncols, 5, projection="3d"),
-        data[location_mask & date_mask],
-        legend=legend,
-    )
+    _plot_timeline(fig.add_subplot(nrows, ncols, (4, 5)), data[date_mask], legend=legend)
 
-    table = fig.add_subplot(nrows, ncols, 6)
+    table = fig.add_subplot(nrows, ncols, (3, 6))
     table.table(
         [[i, j] for i, j in metadata.items()],
         loc="center",
         bbox=[0, 0, 1, 1],
     )
     table.set_axis_off()
-    plt.show()
 
     if fig_title is not None:
         fig.suptitle(fig_title)
 
     fig.set_layout_engine("tight")
-    output_path = output_path.with_suffix(".pdf")
+    if output_path.suffix == "":
+        output_path = output_path.with_suffix(".pdf")
     fig.savefig(output_path)
     LOG.info("Written: %s", output_path)
+    plt.close(fig)
 
 
 def _plot_3d(
@@ -538,7 +558,11 @@ def _map_locations(
     ax.set_aspect("equal")
     ax.set_xlim(limits["longitude"])
     ax.set_ylim(limits["latitude"])
-    cx.add_basemap(ax, source=cx.providers.OpenStreetMap.Mapnik, crs="EPSG:4326")
+
+    try:
+        cx.add_basemap(ax, source=cx.providers.OpenStreetMap.Mapnik, crs="EPSG:4326")
+    except requests.exceptions.ConnectionError:
+        LOG.exception("Failed getting base map")
 
 
 def _plot_timeline(
@@ -580,7 +604,7 @@ def main():
 
     group_images(
         [i for i in itertools.chain.from_iterable(media.values()) if isinstance(i, ImageFile)],
-        output_folder / "image_locations",
+        output_folder / "image_locations.png",
     )
 
     found_paths = list(
