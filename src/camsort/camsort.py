@@ -18,12 +18,14 @@ from collections.abc import Collection, Mapping
 from typing import Any, Literal, NamedTuple
 
 import contextily as cx
+import geopy.distance
 import numpy as np
 import pandas as pd
 from matplotlib import axes, dates
 from matplotlib import pyplot as plt
 from mpl_toolkits import mplot3d
 from PIL import ExifTags, Image
+from sklearn import cluster
 
 ##### CONSTANTS #####
 
@@ -298,12 +300,10 @@ def group_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
         ],
         columns=["name", "latitude", "longitude", "datetime"],
     )
-    output_path = output_path.with_suffix(".csv")
-    data.to_csv(output_path, index=False)
-    LOG.info("Written: %s", output_path)
+    data["timestamp"] = dates.date2num(data["datetime"])
 
     location_mask = ~data[["latitude", "longitude"]].isna().any(axis=1)
-    date_mask = ~data["datetime"].isna()
+    date_mask = ~data["timestamp"].isna()
 
     LOG.info(
         "%s (%s) have location, %s (%s) have a timestamp and %s (%s) have both",
@@ -318,25 +318,75 @@ def group_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
     # TODO: calculate groups using sklearn clustering
     rng = np.random.default_rng()
     data["group"] = rng.integers(0, 10, len(data))
+    _plot_full_and_separate(output_path, data, location_mask, date_mask, "Random Clusters")
 
-    LOG.info("Plotting all random groups")
+    for n_clusters in (20, 50):
+        LOG.info("Fitting KMeans clustering for %s clusters", n_clusters)
+        # KMeans doesn't allow Nans, fill with median to have least impact on clustering
+        cluster_data = data[["longitude", "latitude", "timestamp"]].fillna(
+            data[["longitude", "latitude", "timestamp"]].median()
+        )
+        kmeans = cluster.MiniBatchKMeans(n_clusters).fit(cluster_data)
+        data["group"] = kmeans.predict(cluster_data)
+        _plot_full_and_separate(
+            output_path,
+            data,
+            location_mask,
+            date_mask,
+            f"KMeans {n_clusters} Clusters",
+            metadata={"NFeatures": kmeans.n_features_in_, "KMeans Inertia": kmeans.inertia_},
+        )
+
+
+def _distance(x: pd.Series, centroid: tuple[float, float]) -> float:
+    if x.isna().any():
+        return np.nan
+    return geopy.distance.distance((x["latitude"], x["longitude"]), centroid).km
+
+
+def _plot_full_and_separate(
+    output_path: pathlib.Path,
+    data: pd.DataFrame,
+    location_mask: pd.Series,
+    date_mask: pd.Series,
+    cluster_title: str,
+    metadata: dict[str, str | int | float | bool] | None = None,
+) -> None:
+    output_path = output_path.parent / cluster_title / output_path.name
+    output_path.parent.mkdir(exist_ok=True)
+
+    def func(x: pd.DataFrame) -> pd.Series:
+        centroid = (x["latitude"].median(), x["longitude"].median())
+        return x.apply(_distance, axis=1, centroid=centroid)
+
+    data["centroid_distance"] = data.groupby("group", as_index=False, group_keys=False).apply(
+        func
+    )
+
+    output_path = output_path.with_suffix(".csv")
+    data.to_csv(output_path, index=False)
+    LOG.info("Written: %s", output_path)
+
+    LOG.debug("Plotting all random groups")
     plot_locations_timeline(
         output_path,
         data,
         location_mask,
         date_mask,
         legend=LegendMeta("group", "Random Clusters"),
-        fig_title="All Images Grouped Randomly",
+        fig_title=f"All Images from {cluster_title}",
+        metadata=metadata,
     )
 
     for name, group in data.groupby("group"):
-        LOG.info("Plotting group %s", name)
+        LOG.debug("Plotting group %s", name)
         plot_locations_timeline(
             output_path.with_name(output_path.stem + f"-{name}{output_path.suffix}"),
             group,
             location_mask[group.index],
             date_mask[group.index],
-            fig_title=f"Group {name} from Randomly Grouped",
+            fig_title=f"Group {name} from {cluster_title}",
+            metadata=metadata,
         )
 
 
@@ -347,7 +397,8 @@ def plot_locations_timeline(
     date_mask: pd.Series,
     legend: LegendMeta | None = None,
     fig_title: str | None = None,
-):
+    metadata: dict[str, str | int | float | bool] | None = None,
+) -> None:
     """Plot image locations and timeline for one, or more, groups.
 
     Parameters
@@ -356,7 +407,7 @@ def plot_locations_timeline(
         Path to save figure to.
     data
         Data to be plotted, must contain "longitude", "latitude"
-        and "datetime" columns,
+        and "timestamp" columns. All columns should contains floats.
     location_mask
         Boolean mask for the rows of `data` which contain
         location data.
@@ -367,24 +418,48 @@ def plot_locations_timeline(
         Optional column details to color the plot data.
     fig_title
         Optional title to use for the whole figure.
+    metadata
+        Optional metadata to write on the figure.
     """
+    if metadata is None:
+        metadata = {}
+    metadata["Date Range"] = (
+        f"{data['datetime'].min():%d/%m/%Y} - {data['datetime'].max():%d/%m/%Y}"
+    )
+    metadata["Mean Distance (km)"] = data["centroid_distance"].mean()
+    metadata["Max Distance (km)"] = data["centroid_distance"].max()
+    metadata["Median Distance (km)"] = data["centroid_distance"].median()
+    metadata["Has Date"] = f"{date_mask.sum():,} ({date_mask.sum() / len(date_mask):.1%})"
+    metadata["Has Coordinates"] = (
+        f"{location_mask.sum():,} ({location_mask.sum() / len(location_mask):.1%})"
+    )
+
     fig = plt.figure(figsize=(15, 15))
-    nrows, ncols = 2, 2
+    nrows, ncols = 3, 3
     _map_locations(
         fig.add_subplot(
             nrows,
             ncols,
-            (1, 2),
+            (1, 3),
         ),
         data[location_mask],
         legend=legend,
     )
-    _plot_timeline(fig.add_subplot(nrows, ncols, 3), data[date_mask], legend=legend)
+    _plot_timeline(fig.add_subplot(nrows, ncols, 4), data[date_mask], legend=legend)
     _plot_3d(
-        fig.add_subplot(nrows, ncols, 4, projection="3d"),
+        fig.add_subplot(nrows, ncols, 5, projection="3d"),
         data[location_mask & date_mask],
         legend=legend,
     )
+
+    table = fig.add_subplot(nrows, ncols, 6)
+    table.table(
+        [[i, j] for i, j in metadata.items()],
+        loc="center",
+        bbox=[0, 0, 1, 1],
+    )
+    table.set_axis_off()
+    plt.show()
 
     if fig_title is not None:
         fig.suptitle(fig_title)
@@ -400,17 +475,21 @@ def _plot_3d(
     data: pd.DataFrame,
     legend: LegendMeta | None = None,
 ) -> None:
+    ax.set_title("Images by Location and Timestamp")
+    if len(data) == 0:
+        ax.text(0.5, 0.5, 0.5, "No rows of data", weight="bold", transform=ax.transAxes)
+        return
+
     scatter = ax.scatter(
         data["longitude"],
         data["latitude"],
-        dates.date2num(data["datetime"]),
+        data["timestamp"],
         c=None if legend is None else data[legend.column],
     )
 
     if legend is not None:
         ax.legend(*scatter.legend_elements(), title=legend.full_title)
 
-    ax.set_title("Images by Location and Timestamp")
     ax.set_zlabel("Datetime")
     ax.set_xlabel("Latitude")
     ax.set_ylabel("Longitude")
@@ -423,6 +502,11 @@ def _plot_3d(
 def _map_locations(
     ax: axes.Axes, data: pd.DataFrame, margin: float = 0.2, legend: LegendMeta | None = None
 ) -> None:
+    ax.set_title("Map of Image Locations")
+    if len(data) == 0:
+        ax.text(0.5, 0.5, "No rows of data", weight="bold", transform=ax.transAxes)
+        return
+
     limits = {}
     for col in ("longitude", "latitude"):
         min_ = data[col].min()
@@ -455,28 +539,31 @@ def _map_locations(
     ax.set_xlim(limits["longitude"])
     ax.set_ylim(limits["latitude"])
     cx.add_basemap(ax, source=cx.providers.OpenStreetMap.Mapnik, crs="EPSG:4326")
-    ax.set_title("Map of Image Locations")
 
 
 def _plot_timeline(
     ax: axes.Axes, data: pd.DataFrame, legend: LegendMeta | None = None
 ) -> None:
+    ax.set_title("Images by Timestamp")
+    if len(data) == 0:
+        ax.text(0.5, 0.5, "No rows of data", weight="bold", transform=ax.transAxes)
+        return
+
     bins = 30
     if legend is None:
-        ax.hist(data["datetime"], bins=bins)
+        ax.hist(data["timestamp"], bins=bins)
 
     else:
         labels = []
         datasets = []
-        for group, group_data in data.groupby("group")["datetime"]:
+        for group, group_data in data.groupby("group")["timestamp"]:
             labels.append(group)
-            datasets.append(dates.date2num(group_data.to_numpy()))
+            datasets.append(group_data.to_numpy())
 
         ax.hist(datasets, bins=bins, histtype="barstacked", label=labels)
         ax.legend(title=legend.full_title)
 
-    ax.set_title("Images by Timestamp")
-    locator = dates.YearLocator()
+    locator = dates.AutoDateLocator()
     ax.xaxis.set_major_locator(locator)
     ax.xaxis.set_major_formatter(dates.AutoDateFormatter(locator))
     ax.xaxis.set_tick_params("major", rotation=45)
