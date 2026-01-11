@@ -215,6 +215,21 @@ class ImageFile(MediaFile):
         return Location(longitude, latitude, gps.get(ExifTags.GPS.GPSAltitude, np.nan))
 
 
+@dataclasses.dataclass
+class LegendMeta:
+    """Details for adding a legend to a plot."""
+
+    column: str
+    title: str | None = None
+
+    @property
+    def full_title(self) -> str:
+        """Title, or column name if title not given."""
+        if self.title is None:
+            return self.column
+        return self.title
+
+
 def _json_encoder(
     obj: JSONSerializable | pathlib.Path | datetime.datetime | datetime.date,
 ) -> _Serializable:
@@ -274,8 +289,8 @@ def find_media_files(base_folder: pathlib.Path) -> dict[str, list[MediaFile]]:
     return dict(media_files)
 
 
-def plot_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
-    """Plot image locations and dates."""
+def group_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
+    """Cluster images into groups."""
     data = pd.DataFrame(
         [
             (i.path.stem, i.location.latitude, i.location.longitude, i.created_at)
@@ -304,6 +319,55 @@ def plot_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
     rng = np.random.default_rng()
     data["group"] = rng.integers(0, 10, len(data))
 
+    LOG.info("Plotting all random groups")
+    plot_locations_timeline(
+        output_path,
+        data,
+        location_mask,
+        date_mask,
+        legend=LegendMeta("group", "Random Clusters"),
+        fig_title="All Images Grouped Randomly",
+    )
+
+    for name, group in data.groupby("group"):
+        LOG.info("Plotting group %s", name)
+        plot_locations_timeline(
+            output_path.with_name(output_path.stem + f"-{name}{output_path.suffix}"),
+            group,
+            location_mask[group.index],
+            date_mask[group.index],
+            fig_title=f"Group {name} from Randomly Grouped",
+        )
+
+
+def plot_locations_timeline(
+    output_path: pathlib.Path,
+    data: pd.DataFrame,
+    location_mask: pd.Series,
+    date_mask: pd.Series,
+    legend: LegendMeta | None = None,
+    fig_title: str | None = None,
+):
+    """Plot image locations and timeline for one, or more, groups.
+
+    Parameters
+    ----------
+    output_path
+        Path to save figure to.
+    data
+        Data to be plotted, must contain "longitude", "latitude"
+        and "datetime" columns,
+    location_mask
+        Boolean mask for the rows of `data` which contain
+        location data.
+    date_mask
+        Boolean mask for the rows of `data` which contain
+        datetime data.
+    legend
+        Optional column details to color the plot data.
+    fig_title
+        Optional title to use for the whole figure.
+    """
     fig = plt.figure(figsize=(15, 15))
     nrows, ncols = 2, 2
     _map_locations(
@@ -312,13 +376,18 @@ def plot_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
             ncols,
             (1, 2),
         ),
-        data,
-        location_mask,
+        data[location_mask],
+        legend=legend,
     )
-    _plot_timeline(fig.add_subplot(nrows, ncols, 3), data, date_mask)
+    _plot_timeline(fig.add_subplot(nrows, ncols, 3), data[date_mask], legend=legend)
     _plot_3d(
-        fig.add_subplot(nrows, ncols, 4, projection="3d"), data, location_mask & date_mask
+        fig.add_subplot(nrows, ncols, 4, projection="3d"),
+        data[location_mask & date_mask],
+        legend=legend,
     )
+
+    if fig_title is not None:
+        fig.suptitle(fig_title)
 
     fig.set_layout_engine("tight")
     output_path = output_path.with_suffix(".pdf")
@@ -326,14 +395,20 @@ def plot_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
     LOG.info("Written: %s", output_path)
 
 
-def _plot_3d(ax: mplot3d.Axes3D, data: pd.DataFrame, mask: pd.Series) -> None:
+def _plot_3d(
+    ax: mplot3d.Axes3D,
+    data: pd.DataFrame,
+    legend: LegendMeta | None = None,
+) -> None:
     scatter = ax.scatter(
-        data.loc[mask, "longitude"],
-        data.loc[mask, "latitude"],
-        dates.date2num(data.loc[mask, "datetime"]),
-        c=data.loc[mask, "group"],
+        data["longitude"],
+        data["latitude"],
+        dates.date2num(data["datetime"]),
+        c=None if legend is None else data[legend.column],
     )
-    ax.legend(*scatter.legend_elements(), title="Random Clusters")
+
+    if legend is not None:
+        ax.legend(*scatter.legend_elements(), title=legend.full_title)
 
     ax.set_title("Images by Location and Timestamp")
     ax.set_zlabel("Datetime")
@@ -346,12 +421,12 @@ def _plot_3d(ax: mplot3d.Axes3D, data: pd.DataFrame, mask: pd.Series) -> None:
 
 
 def _map_locations(
-    ax: axes.Axes, data: pd.DataFrame, mask: pd.Series, margin: float = 0.2
+    ax: axes.Axes, data: pd.DataFrame, margin: float = 0.2, legend: LegendMeta | None = None
 ) -> None:
     limits = {}
     for col in ("longitude", "latitude"):
-        min_ = data.loc[mask, col].min()
-        max_ = data.loc[mask, col].max()
+        min_ = data[col].min()
+        max_ = data[col].max()
 
         diff = abs(max_ - min_)
         limits[col] = (min_ - (diff * margin), max_ + (diff * margin))
@@ -368,11 +443,13 @@ def _map_locations(
         )
 
     scatter = ax.scatter(
-        data.loc[mask, "longitude"],
-        data.loc[mask, "latitude"],
-        c=data.loc[mask, "group"],
+        data["longitude"],
+        data["latitude"],
+        c=None if legend is None else data[legend.column],
     )
-    ax.legend(*scatter.legend_elements(), title="Random Cluster")
+    if legend is not None:
+        ax.legend(*scatter.legend_elements(), title=legend.full_title)
+
     ax.set_axis_off()
     ax.set_aspect("equal")
     ax.set_xlim(limits["longitude"])
@@ -381,15 +458,22 @@ def _map_locations(
     ax.set_title("Map of Image Locations")
 
 
-def _plot_timeline(ax: axes.Axes, data: pd.DataFrame, mask: pd.Series) -> None:
-    labels = []
-    datasets = []
-    for group, group_data in data.loc[mask, :].groupby("group")["datetime"]:
-        labels.append(group)
-        datasets.append(dates.date2num(group_data.to_numpy()))
+def _plot_timeline(
+    ax: axes.Axes, data: pd.DataFrame, legend: LegendMeta | None = None
+) -> None:
+    bins = 30
+    if legend is None:
+        ax.hist(data["datetime"], bins=bins)
 
-    ax.hist(datasets, bins=30, histtype="barstacked", label=labels)
-    ax.legend(title="Random Cluster")
+    else:
+        labels = []
+        datasets = []
+        for group, group_data in data.groupby("group")["datetime"]:
+            labels.append(group)
+            datasets.append(dates.date2num(group_data.to_numpy()))
+
+        ax.hist(datasets, bins=bins, histtype="barstacked", label=labels)
+        ax.legend(title=legend.full_title)
 
     ax.set_title("Images by Timestamp")
     locator = dates.YearLocator()
@@ -405,9 +489,9 @@ def main():
     logging.basicConfig(level=logging.INFO)
 
     media = find_media_files(base_folder)
-    # dump_json(output_folder / "media.json", media)
+    dump_json(output_folder / "media.json", media)
 
-    plot_images(
+    group_images(
         [i for i in itertools.chain.from_iterable(media.values()) if isinstance(i, ImageFile)],
         output_folder / "image_locations",
     )
