@@ -11,6 +11,7 @@ import functools
 import itertools
 import json
 import logging
+import logging.config
 import os
 import pathlib
 import warnings
@@ -323,17 +324,20 @@ def group_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
         f"{(location_mask & date_mask).sum() / len(data):.1%}",
     )
 
-    # TODO: calculate groups using sklearn clustering
     rng = np.random.default_rng()
     data["group"] = rng.integers(0, 10, len(data))
     _plot_full_and_separate(output_path, data, location_mask, date_mask, "Random Clusters")
 
+    cluster_data = data[["longitude", "latitude", "timestamp"]].fillna(
+        data[["longitude", "latitude", "timestamp"]].mean()
+    )
+    cluster_data = (cluster_data - cluster_data.min()) / (
+        cluster_data.max() - cluster_data.min()
+    )
+
     for n_clusters in (50, 100):
         LOG.info("Fitting KMeans clustering for %s clusters", n_clusters)
         # KMeans doesn't allow Nans, fill with mean to have least impact on clustering
-        cluster_data = data[["longitude", "latitude", "timestamp"]].fillna(
-            data[["longitude", "latitude", "timestamp"]].mean()
-        )
         kmeans = cluster.KMeans(n_clusters).fit(cluster_data)
         data["group"] = kmeans.predict(cluster_data)
         _plot_full_and_separate(
@@ -343,6 +347,20 @@ def group_images(images: list[ImageFile], output_path: pathlib.Path) -> None:
             date_mask,
             f"KMeans {n_clusters} Clusters",
             metadata={"KMeans Inertia": _fmt_number(kmeans.inertia_)},
+        )
+
+    for threshhold in (0.01, 0.05, 0.1):
+        LOG.info("Fitting Agglomerative clustering with %s threshold")
+        agglom = cluster.AgglomerativeClustering(
+            n_clusters=None, distance_threshold=threshhold
+        )
+        data["group"] = agglom.fit_predict(cluster_data)
+        _plot_full_and_separate(
+            output_path,
+            data,
+            location_mask,
+            date_mask,
+            f"Agglomerative Clusters - {threshhold}",
         )
 
 
@@ -364,12 +382,15 @@ def _plot_full_and_separate(
     output_path.parent.mkdir(exist_ok=True)
 
     def func(x: pd.DataFrame) -> pd.Series:
+        if x.isna().all().all():
+            return pd.Series([np.nan] * len(x), index=x.index)
+
         centroid = (x["latitude"].median(), x["longitude"].median())
         return x.apply(_distance, axis=1, centroid=centroid)
 
-    data["centroid_distance"] = data.groupby("group", as_index=False, group_keys=False).apply(
-        func
-    )
+    data["centroid_distance"] = data.groupby("group", as_index=False, group_keys=False)[
+        ["latitude", "longitude"]
+    ].apply(func)
 
     csv_path = output_path.with_suffix(".csv")
     data.to_csv(csv_path, index=False)
@@ -454,9 +475,10 @@ def plot_locations_timeline(
     metadata["Has Coordinates"] = (
         f"{location_mask.sum():,} ({location_mask.sum() / len(location_mask):.1%})"
     )
-    metadata["Mean Distance (km)"] = _fmt_number(data["centroid_distance"].mean())
-    metadata["Max Distance (km)"] = _fmt_number(data["centroid_distance"].max())
-    metadata["Median Distance (km)"] = _fmt_number(data["centroid_distance"].median())
+    if not data["centroid_distance"].isna().all():
+        metadata["Mean Distance (km)"] = _fmt_number(data["centroid_distance"].mean())
+        metadata["Max Distance (km)"] = _fmt_number(data["centroid_distance"].max())
+        metadata["Median Distance (km)"] = _fmt_number(data["centroid_distance"].median())
 
     fig = plt.figure(figsize=(15, 15))
     nrows, ncols = 2, 3
@@ -486,7 +508,7 @@ def plot_locations_timeline(
     if output_path.suffix == "":
         output_path = output_path.with_suffix(".pdf")
     fig.savefig(output_path)
-    LOG.info("Written: %s", output_path)
+    LOG.debug("Written: %s", output_path)
     plt.close(fig)
 
 
@@ -531,6 +553,9 @@ def _map_locations(
     for col in ("longitude", "latitude"):
         min_ = data[col].min()
         max_ = data[col].max()
+        if min_ == max_:
+            min_ -= 0.1
+            max_ += 0.1
 
         diff = abs(max_ - min_)
         limits[col] = (min_ - (diff * margin), max_ + (diff * margin))
@@ -544,6 +569,14 @@ def _map_locations(
         limits["latitude"] = (
             limits["latitude"][0] - (adjustment // 2),
             limits["latitude"][1] + (adjustment // 2),
+        )
+        y_diff = abs(limits["latitude"][1] - limits["latitude"][0])
+
+    if x_diff * (ratio - 0.1) > y_diff:
+        adjustment = (ratio * y_diff) - x_diff
+        limits["longitude"] = (
+            limits["longitude"][0] - (adjustment // 2),
+            limits["longitude"][1] + (adjustment // 2),
         )
 
     scatter = ax.scatter(
@@ -593,11 +626,36 @@ def _plot_timeline(
     ax.xaxis.set_tick_params("major", rotation=45)
 
 
+def _setup_logging(path: pathlib.Path) -> None:
+    logger = logging.getLogger(__package__)
+    logger.setLevel(logging.INFO)
+
+    fmt = logging.Formatter(
+        "{asctime} [{levelname:10.10}] {message}", style="{", datefmt="%H:%M"
+    )
+
+    console = logging.StreamHandler()
+    console.setLevel(logging.INFO)
+    console.setFormatter(fmt)
+    logger.addHandler(console)
+
+    fmt = logging.Formatter(
+        "{asctime} {name:>15.15} [{levelname:10.10}] {message}",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        style="{",
+    )
+    file = logging.FileHandler(path)
+    file.setLevel(logging.DEBUG)
+    file.setFormatter(fmt)
+    logger.addHandler(file)
+
+
 def main():
     base_folder = pathlib.Path("data/images")
     output_folder = base_folder.parent / "camsort-outputs"
     output_folder.mkdir(exist_ok=True)
-    logging.basicConfig(level=logging.INFO)
+
+    _setup_logging(output_folder / "camsort.log")
 
     media = find_media_files(base_folder)
     dump_json(output_folder / "media.json", media)
